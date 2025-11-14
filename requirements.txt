@@ -8,3 +8,5 @@ tensorboard
 tqdm
 matplotlib
 wandb
+scipy
+ultralytics

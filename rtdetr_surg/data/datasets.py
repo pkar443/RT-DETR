@@ -1,128 +1,188 @@
-"""Dataset definitions for laparoscopic surgical segmentation."""
+"""Dataset utilities for laparoscopic surgical segmentation."""
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-import torch
 from PIL import Image
+import torch
 from torch.utils.data import DataLoader, Dataset
 
-from .transforms import build_transforms
+from .transforms import get_train_transform, get_val_transform
+
+ALLOWED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".tif", ".bmp"}
 
 
 @dataclass
 class DatasetConfig:
     name: str
     root: str
-    split_file: Optional[str] = None
-    transforms: Optional[Dict] = None
+    split: str = "train"
+    num_classes: int = 4
+    image_size: int = 640
 
 
-class BaseSegmentationDataset(Dataset):
-    """Shared logic for segmentation datasets."""
+class BaseSurgicalDataset(Dataset):
+    """Shared logic for surgical segmentation datasets."""
 
     def __init__(
         self,
         cfg: DatasetConfig,
-        transforms: Optional[Callable] = None,
-        image_suffix: str = ".png",
-        mask_suffix: str = ".png",
+        is_train: bool,
     ) -> None:
         self.cfg = cfg
         self.root = Path(cfg.root)
-        self.transforms = transforms
-        self.image_suffix = image_suffix
-        self.mask_suffix = mask_suffix
-        self.samples = self._load_samples()
+        self.images_dir = self.root / "images"
+        self.masks_dir = self.root / "masks"
+        self.image_paths = self._load_files()
+        self.transforms = get_train_transform(cfg.image_size) if is_train else get_val_transform(cfg.image_size)
 
-    def _load_samples(self) -> List[Tuple[Path, Path]]:
-        """Read split file or infer pairs. Override per dataset if needed."""
-        if self.cfg.split_file:
-            split_path = Path(self.cfg.split_file)
-            with open(split_path, "r", encoding="utf-8") as f:
-                entries = json.load(f)
-            return [
-                (self.root / e["image"], self.root / e["mask"])
-                for e in entries
-            ]
-        # TODO: Replace heuristic discovery with dataset-specific structure.
-        images = sorted(self.root.glob(f"**/*{self.image_suffix}"))
-        masks = [p.with_suffix(self.mask_suffix) for p in images]
-        return list(zip(images, masks))
+    def _load_files(self) -> List[Path]:
+        if not self.images_dir.exists():
+            raise FileNotFoundError(f"Missing images directory: {self.images_dir}")
+        files = [p for p in sorted(self.images_dir.glob("**/*")) if p.suffix.lower() in ALLOWED_IMAGE_EXTS]
+        if not files:
+            raise RuntimeError(f"No images found in {self.images_dir}")
+        return files
 
     def __len__(self) -> int:
-        return len(self.samples)
+        return len(self.image_paths)
 
-    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
-        image_path, mask_path = self.samples[idx]
-        image = Image.open(image_path).convert("RGB")
-        mask = Image.open(mask_path)
-        image_np = np.asarray(image)
-        mask_np = np.asarray(mask)
-        sample = {"image": image_np, "mask": mask_np}
-        if self.transforms:
-            sample = self.transforms(image=image_np, mask=mask_np)
-            image_np = sample["image"]
-            mask_np = sample["mask"]
-        image_tensor = torch.from_numpy(image_np).permute(2, 0, 1).float() / 255.0
-        mask_tensor = torch.from_numpy(mask_np).long()
-        return {"images": image_tensor, "masks": mask_tensor}
+    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        image_path = self.image_paths[idx]
+        mask_path = self._resolve_mask_path(image_path)
+        image = np.array(Image.open(image_path).convert("RGB"))
+        mask = np.array(Image.open(mask_path))
+        augmented = self.transforms(image=image, mask=mask)
+        image = augmented["image"].astype(np.float32)
+        mask = augmented["mask"].astype(np.int64)
+        image_tensor = torch.from_numpy(image).permute(2, 0, 1).contiguous()
+        target = self._build_target(mask)
+        target["image_id"] = torch.tensor([idx], dtype=torch.int64)
+        return image_tensor, target
+
+    def _resolve_mask_path(self, image_path: Path) -> Path:
+        candidate = self.masks_dir / image_path.name
+        if candidate.exists():
+            return candidate
+        fallback = self.masks_dir / f"{image_path.stem}.png"
+        if not fallback.exists():
+            raise FileNotFoundError(f"Mask not found for {image_path.name} in {self.masks_dir}")
+        return fallback
+
+    def _build_target(self, mask: np.ndarray) -> Dict[str, torch.Tensor]:
+        masks, boxes, labels = [], [], []
+        h, w = mask.shape
+        unique_ids = np.unique(mask)
+        unique_ids = [uid for uid in unique_ids if uid > 0]
+        for cls_id in unique_ids:
+            binary = (mask == cls_id).astype(np.uint8)
+            if binary.sum() == 0:
+                continue
+            ys, xs = np.where(binary)
+            x_min, x_max = xs.min(), xs.max()
+            y_min, y_max = ys.min(), ys.max()
+            cx = ((x_min + x_max) / 2.0) / w
+            cy = ((y_min + y_max) / 2.0) / h
+            bw = (x_max - x_min + 1) / w
+            bh = (y_max - y_min + 1) / h
+            masks.append(torch.from_numpy(binary.astype(np.float32)))
+            boxes.append(torch.tensor([cx, cy, bw, bh], dtype=torch.float32))
+            labels.append(torch.tensor(cls_id - 1, dtype=torch.int64))
+        if masks:
+            masks_tensor = torch.stack(masks)
+            boxes_tensor = torch.stack(boxes)
+            labels_tensor = torch.stack(labels)
+        else:
+            masks_tensor = torch.zeros((0, h, w), dtype=torch.float32)
+            boxes_tensor = torch.zeros((0, 4), dtype=torch.float32)
+            labels_tensor = torch.zeros((0,), dtype=torch.int64)
+        target = {
+            "boxes": boxes_tensor,
+            "labels": labels_tensor,
+            "masks": masks_tensor,
+            "semantic_mask": torch.from_numpy(mask.astype(np.int64)),
+        }
+        return target
 
 
-class CholecSeg8kDataset(BaseSegmentationDataset):
-    """CholecSeg8k dataset loader."""
+class CholecSegEndoscapesDataset(BaseSurgicalDataset):
+    """Generic dataset for CholecSeg8k and Endoscapes folder structure."""
 
 
-class EndoscapesDataset(BaseSegmentationDataset):
-    """Endoscapes dataset loader."""
+class EndoVisDataset(BaseSurgicalDataset):
+    """Dataset for EndoVis evaluation splits."""
 
 
-class EndoVisDataset(BaseSegmentationDataset):
-    """EndoVis instrument segmentation dataset loader."""
+def _build_dataset(cfg: Dict, split: str) -> Dataset:
+    ds_cfg = DatasetConfig(
+        name=cfg.get("name", split),
+        root=cfg["root"],
+        split=split,
+        num_classes=cfg.get("num_classes", 4),
+        image_size=cfg.get("image_size", 640),
+    )
+    is_train = split == "train"
+    name = ds_cfg.name.lower()
+    if name in {"cholecseg8k", "endoscapes", "cholecseg"}:
+        return CholecSegEndoscapesDataset(ds_cfg, is_train=is_train)
+    if name == "endovis":
+        return EndoVisDataset(ds_cfg, is_train=is_train)
+    raise ValueError(f"Unsupported dataset: {ds_cfg.name}")
 
 
-def build_dataset(cfg_dict: Dict) -> Dataset:
-    """Factory for dataset given a config dictionary."""
-    cfg = DatasetConfig(**cfg_dict)
-    transforms = build_transforms(cfg.transforms)
-    name = cfg.name.lower()
-    mapping = {
-        "cholecseg8k": CholecSeg8kDataset,
-        "endoscapes": EndoscapesDataset,
-        "endovis": EndoVisDataset,
-    }
-    if name not in mapping:
-        raise ValueError(f"Unsupported dataset: {cfg.name}")
-    dataset_cls = mapping[name]
-    return dataset_cls(cfg=cfg, transforms=transforms)
+def _collate_fn(batch: List[Tuple[torch.Tensor, Dict[str, torch.Tensor]]]) -> Tuple[torch.Tensor, List[Dict[str, torch.Tensor]]]:
+    images = torch.stack([sample[0] for sample in batch], dim=0)
+    targets = []
+    for _, target in batch:
+        moved = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in target.items()}
+        targets.append(moved)
+    return images, targets
 
 
 def build_dataloaders(
-    train_cfg: Dict,
-    val_cfg: Dict,
+    data_cfg: Dict,
     batch_size: int,
     num_workers: int = 4,
     pin_memory: bool = True,
-) -> Tuple[DataLoader, DataLoader]:
-    """Utility to build train/val dataloaders."""
-    train_ds = build_dataset(train_cfg)
-    val_ds = build_dataset(val_cfg)
+    image_size: Optional[int] = None,
+) -> Tuple[DataLoader, DataLoader, Optional[DataLoader]]:
+    """Build train/val/test dataloaders from config dictionaries."""
+    splits = {}
+    for split_name in ["train", "val", "test"]:
+        if split_name in data_cfg:
+            split_cfg = dict(data_cfg[split_name])
+            if image_size is not None:
+                split_cfg.setdefault("image_size", image_size)
+            splits[split_name] = _build_dataset(split_cfg, split=split_name)
+    if "train" not in splits or "val" not in splits:
+        raise ValueError("Both train and val splits must be provided in the data config")
     train_loader = DataLoader(
-        train_ds,
+        splits["train"],
         batch_size=batch_size,
         shuffle=True,
         num_workers=num_workers,
         pin_memory=pin_memory,
+        collate_fn=_collate_fn,
     )
     val_loader = DataLoader(
-        val_ds,
+        splits["val"],
         batch_size=batch_size,
         shuffle=False,
         num_workers=num_workers,
         pin_memory=pin_memory,
+        collate_fn=_collate_fn,
     )
-    return train_loader, val_loader
+    test_loader = None
+    if "test" in splits:
+        test_loader = DataLoader(
+            splits["test"],
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=num_workers,
+            pin_memory=pin_memory,
+            collate_fn=_collate_fn,
+        )
+    return train_loader, val_loader, test_loader

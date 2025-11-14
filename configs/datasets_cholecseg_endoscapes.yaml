@@ -1,24 +1,17 @@
 train:
   name: cholecseg8k
-  root: /path/to/cholecseg8k/train
-  split_file: null
-  transforms:
-    resize:
-      height: 640
-      width: 640
-    hflip: 0.5
-    color_jitter:
-      brightness: 0.2
-      contrast: 0.2
-      saturation: 0.2
-      hue: 0.1
-      p: 0.8
+  root: /path/to/cholecseg8k
+  num_classes: 4
+  image_size: 640
 
 val:
   name: endoscapes
-  root: /path/to/endoscapes/val
-  split_file: null
-  transforms:
-    resize:
-      height: 640
-      width: 640
+  root: /path/to/endoscapes
+  num_classes: 4
+  image_size: 640
+
+test:
+  name: endovis
+  root: /path/to/endovis
+  num_classes: 4
+  image_size: 640

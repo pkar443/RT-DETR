@@ -40,6 +40,9 @@ python scripts/train.py \
   --run-name finetune_rtdetr_seg_640
 ```
 
+> Data layout: each dataset root should contain `images/` and `masks/` folders with
+> identical file names (e.g., `images/frame_001.png` and `masks/frame_001.png`).
+
 ## Stage-2 Temporal Consistency (placeholder)
 
 ```bash

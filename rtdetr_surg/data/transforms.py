@@ -1,39 +1,39 @@
-"""Augmentation and preprocessing utilities using Albumentations."""
+"""Albumentations augmentation pipelines for training/validation."""
 from __future__ import annotations
 
-from typing import Dict, Optional
+from typing import Callable
 
 import albumentations as A
-from albumentations.pytorch import ToTensorV2
+import cv2
+
+IMAGENET_MEAN = (0.485, 0.456, 0.406)
+IMAGENET_STD = (0.229, 0.224, 0.225)
 
 
-def build_transforms(cfg: Optional[Dict]) -> Optional[callable]:
-    """Create Albumentations transform pipeline from config dict."""
-    if cfg is None:
-        return None
-    aug_list = []
-    if cfg.get("resize"):
-        resize = cfg["resize"]
-        aug_list.append(
-            A.Resize(height=resize["height"], width=resize["width"], interpolation=1)
-        )
-    if cfg.get("hflip", False):
-        aug_list.append(A.HorizontalFlip(p=cfg["hflip"]))
-    if cfg.get("vflip", False):
-        aug_list.append(A.VerticalFlip(p=cfg["vflip"]))
-    if cfg.get("color_jitter"):
-        params = cfg["color_jitter"]
-        aug_list.append(
-            A.ColorJitter(
-                brightness=params.get("brightness", 0.2),
-                contrast=params.get("contrast", 0.2),
-                saturation=params.get("saturation", 0.2),
-                hue=params.get("hue", 0.1),
-                p=params.get("p", 0.5),
-            )
-        )
-    if cfg.get("blur"):
-        aug_list.append(A.Blur(blur_limit=3, p=cfg["blur"].get("p", 0.1)))
-    aug_list.append(A.Normalize())
-    aug_list.append(ToTensorV2())
-    return A.Compose(aug_list)
+def get_train_transform(image_size: int) -> Callable:
+    """Return Albumentations transform pipeline for training."""
+    return A.Compose(
+        [
+            A.LongestMaxSize(max_size=image_size),
+            A.PadIfNeeded(image_size, image_size, border_mode=cv2.BORDER_CONSTANT, value=0, mask_value=0),
+            A.RandomCrop(height=image_size, width=image_size),
+            A.HorizontalFlip(p=0.5),
+            A.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.1, p=0.8),
+            A.ShiftScaleRotate(shift_limit=0.05, scale_limit=0.15, rotate_limit=10, p=0.9, border_mode=cv2.BORDER_REFLECT101),
+            A.MotionBlur(p=0.2),
+            A.ElasticTransform(alpha=1.0, sigma=50, alpha_affine=20, border_mode=cv2.BORDER_REFLECT101, p=0.1),
+            A.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD, max_pixel_value=255.0),
+        ]
+    )
+
+
+def get_val_transform(image_size: int) -> Callable:
+    """Return Albumentations transform pipeline for validation/test."""
+    return A.Compose(
+        [
+            A.LongestMaxSize(max_size=image_size),
+            A.PadIfNeeded(image_size, image_size, border_mode=cv2.BORDER_CONSTANT, value=0, mask_value=0),
+            A.CenterCrop(height=image_size, width=image_size),
+            A.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD, max_pixel_value=255.0),
+        ]
+    )

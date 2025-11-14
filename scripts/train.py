@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import pprint
 from pathlib import Path
 
 import torch
@@ -32,57 +31,40 @@ def main() -> None:
     args = parse_args()
     cfg = load_yaml(args.config)
     data_cfg = load_yaml(args.data_config)
-    print("Loaded config:")
-    pprint.pprint(cfg)
     set_random_seed(cfg["training"].get("seed", 42))
 
-    device = torch.device(args.device if torch.cuda.is_available() else "cpu")
+    device_name = args.device if args.device != "cuda" or torch.cuda.is_available() else "cpu"
+    device = torch.device(device_name)
+
     model = RTDetrSeg.from_config(cfg["model"]).to(device)
 
-    train_loader, val_loader = build_dataloaders(
-        train_cfg=data_cfg["train"],
-        val_cfg=data_cfg["val"],
+    image_size_cfg = cfg["training"].get("image_size", 640)
+    if isinstance(image_size_cfg, (list, tuple)):
+        image_size = int(image_size_cfg[0])
+    else:
+        image_size = int(image_size_cfg)
+
+    train_loader, val_loader, _ = build_dataloaders(
+        data_cfg=data_cfg,
         batch_size=cfg["training"]["batch_size"],
         num_workers=cfg["training"].get("num_workers", 4),
         pin_memory=True,
-    )
-
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=cfg["training"]["learning_rate"],
-        weight_decay=cfg["training"].get("weight_decay", 0.0),
-        betas=tuple(cfg["training"].get("betas", [0.9, 0.999])),
-    )
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer,
-        T_max=cfg["training"]["epochs"] * max(1, len(train_loader)),
+        image_size=image_size,
     )
 
     log_dir = Path(cfg.get("logging", {}).get("log_dir", "runs")) / args.run_name
     checkpoint_dir = Path(cfg["training"].get("checkpoint_dir", "checkpoints")) / args.run_name
-    checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
     trainer = SupervisedTrainer(
         model=model,
-        optimizer=optimizer,
-        scheduler=scheduler,
+        train_loader=train_loader,
+        val_loader=val_loader,
         device=device,
+        cfg=cfg,
         log_dir=str(log_dir),
-        num_classes=cfg["model"]["num_classes"],
+        checkpoint_dir=checkpoint_dir,
     )
-
-    for epoch in range(cfg["training"]["epochs"]):
-        metrics = trainer.train_one_epoch(
-            epoch=epoch,
-            dataloader=train_loader,
-            val_loader=val_loader,
-            checkpoint_dir=checkpoint_dir,
-        )
-        print(f"Epoch {epoch}: loss={metrics['loss']:.4f} mIoU={metrics['miou']:.4f} dice={metrics['dice']:.4f}")
-
-    final_ckpt = checkpoint_dir / "final_model.pt"
-    torch.save({"model": model.state_dict()}, final_ckpt)
-    print(f"Training complete. Final checkpoint saved to {final_ckpt}")
+    trainer.train()
 
 
 if __name__ == "__main__":

@@ -1,140 +1,159 @@
-"""Supervised training logic for RTDetrSeg."""
+"""Supervised trainer for RTDetrSeg."""
 from __future__ import annotations
 
+from collections import defaultdict
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict, List, Tuple
 
 import torch
-from torch.utils.data import DataLoader
+from torch.cuda.amp import GradScaler, autocast
 from torch.utils.tensorboard import SummaryWriter
 
-from rtdetr_surg.models import RTDetrSeg
 
-
-def compute_segmentation_metrics(
-    preds: torch.Tensor, targets: torch.Tensor, num_classes: int
-) -> Tuple[float, float]:
-    """Compute mean IoU and Dice scores."""
-    preds_classes = preds.argmax(dim=1)
-    miou, dice = 0.0, 0.0
-    for cls in range(num_classes):
-        pred_mask = preds_classes == cls
-        target_mask = targets == cls
+def compute_semantic_metrics(pred: torch.Tensor, target: torch.Tensor, num_classes: int) -> Tuple[float, float]:
+    """Compute mIoU and Dice across classes (ignoring background)."""
+    miou_total = 0.0
+    dice_total = 0.0
+    denom_classes = max(1, num_classes)
+    for cls in range(1, num_classes + 1):
+        pred_mask = pred == cls
+        target_mask = target == cls
         intersection = (pred_mask & target_mask).sum().item()
         union = (pred_mask | target_mask).sum().item() + 1e-6
         denom = pred_mask.sum().item() + target_mask.sum().item() + 1e-6
-        miou += intersection / union
-        dice += 2 * intersection / denom
-    return miou / num_classes, dice / num_classes
+        miou_total += intersection / union
+        dice_total += 2 * intersection / denom
+    return miou_total / denom_classes, dice_total / denom_classes
 
 
 class SupervisedTrainer:
-    """Handles standard supervised finetuning."""
+    """Handles Stage-1 supervised finetuning with TensorBoard logging."""
 
     def __init__(
         self,
-        model: RTDetrSeg,
-        optimizer: torch.optim.Optimizer,
-        scheduler: torch.optim.lr_scheduler._LRScheduler | None,
+        model: torch.nn.Module,
+        train_loader,
+        val_loader,
         device: torch.device,
+        cfg: Dict,
         log_dir: str,
-        num_classes: int,
+        checkpoint_dir: Path,
     ) -> None:
         self.model = model
-        self.optimizer = optimizer
-        self.scheduler = scheduler
+        self.train_loader = train_loader
+        self.val_loader = val_loader
         self.device = device
-        self.num_classes = num_classes
-        self.writer = SummaryWriter(log_dir=log_dir)
+        self.cfg = cfg
+        self.training_cfg = cfg["training"]
+        self.num_classes = cfg["model"]["num_classes"]
+        self.writer = SummaryWriter(log_dir)
+        self.checkpoint_dir = Path(checkpoint_dir)
+        self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        self.optimizer = torch.optim.AdamW(
+            self.model.parameters(),
+            lr=self.training_cfg.get("learning_rate", 5e-4),
+            weight_decay=self.training_cfg.get("weight_decay", 1e-4),
+        )
+        self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            self.optimizer, T_max=self.training_cfg.get("epochs", 50)
+        )
+        self.scaler = GradScaler(enabled=device.type == "cuda")
         self.global_step = 0
         self.best_miou = 0.0
 
-    def _compute_loss(self, outputs: Dict[str, torch.Tensor], batch: Dict[str, torch.Tensor]) -> torch.Tensor:
-        """Placeholder loss combining logits and masks.
+    def train(self) -> None:
+        epochs = self.training_cfg.get("epochs", 50)
+        for epoch in range(epochs):
+            train_stats = self._train_one_epoch()
+            val_stats = self._evaluate()
+            self.scheduler.step()
+            self._log_epoch(epoch, train_stats, val_stats)
+            if val_stats["miou"] > self.best_miou:
+                self.best_miou = val_stats["miou"]
+                self._save_checkpoint(epoch, best=True)
+            print(
+                f"Epoch {epoch+1}/{epochs} - loss: {train_stats.get('loss_total', 0):.4f} "
+                f"val_mIoU: {val_stats['miou']:.4f} val_Dice: {val_stats['dice']:.4f}"
+            )
+        self._save_checkpoint(epochs, best=False)
 
-        TODO: Replace with RT-DETR detection + mask losses.
-        """
-        logits = outputs["pred_logits"]
-        masks = outputs["pred_masks"]
-        target_masks = batch["masks"].to(self.device)
-        cls_targets = target_masks.view(target_masks.size(0), -1).mean(dim=1)
-        cls_targets = torch.clamp(cls_targets, 0, self.num_classes - 1).long()
-        cls_loss = torch.nn.functional.cross_entropy(logits, cls_targets)
-        resized_targets = torch.nn.functional.one_hot(
-            target_masks, num_classes=self.num_classes
-        ).permute(0, 3, 1, 2).float()
-        resized_targets = torch.nn.functional.interpolate(
-            resized_targets, size=masks.shape[-2:], mode="nearest"
-        )
-        mask_loss = torch.nn.functional.binary_cross_entropy_with_logits(
-            masks, resized_targets
-        )
-        return cls_loss + mask_loss
-
-    def train_one_epoch(
-        self,
-        epoch: int,
-        dataloader: DataLoader,
-        val_loader: DataLoader,
-        checkpoint_dir: Path,
-    ) -> Dict[str, float]:
+    def _train_one_epoch(self) -> Dict[str, float]:
         self.model.train()
-        total_loss = 0.0
-        for batch in dataloader:
-            batch = {k: v.to(self.device) for k, v in batch.items()}
-            outputs = self.model(batch)
-            loss = self._compute_loss(outputs, batch)
-            self.optimizer.zero_grad()
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), 5.0)
-            self.optimizer.step()
-            total_loss += loss.item()
-            if self.scheduler:
-                self.scheduler.step()
-            self.writer.add_scalar("train/loss", loss.item(), self.global_step)
+        metrics = defaultdict(float)
+        for images, targets in self.train_loader:
+            images = images.to(self.device, non_blocking=True)
+            targets = self._move_targets(targets)
+            self.optimizer.zero_grad(set_to_none=True)
+            with autocast(enabled=self.device.type == "cuda"):
+                outputs = self.model(images, targets)
+                loss = outputs["loss_total"]
+            self.scaler.scale(loss).backward()
+            torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
+            for key, value in outputs.items():
+                if key.startswith("loss"):
+                    metrics[key] += value.item()
             self.global_step += 1
-        val_metrics = self.validate(val_loader)
-        avg_loss = total_loss / max(1, len(dataloader))
-        self.writer.add_scalar("val/mIoU", val_metrics["miou"], epoch)
-        self.writer.add_scalar("val/dice", val_metrics["dice"], epoch)
-        self.writer.add_scalar("val/loss", val_metrics["loss"], epoch)
-        if val_metrics["miou"] > self.best_miou:
-            self.best_miou = val_metrics["miou"]
-            self._save_checkpoint(checkpoint_dir / "best_miou.pt", epoch)
-        return {"loss": avg_loss, **val_metrics}
+        num_batches = max(1, len(self.train_loader))
+        return {k: v / num_batches for k, v in metrics.items()}
 
-    def validate(self, dataloader: DataLoader) -> Dict[str, float]:
+    def _evaluate(self) -> Dict[str, float]:
         self.model.eval()
-        total_loss = 0.0
+        loss_tracker = defaultdict(float)
         total_miou = 0.0
         total_dice = 0.0
         with torch.no_grad():
-            for batch in dataloader:
-                batch = {k: v.to(self.device) for k, v in batch.items()}
-                outputs = self.model(batch)
-                loss = self._compute_loss(outputs, batch)
-                total_loss += loss.item()
-                probs = torch.softmax(outputs["pred_masks"], dim=1)
-                miou, dice = compute_segmentation_metrics(
-                    probs.detach(), batch["masks"], self.num_classes
-                )
+            for images, targets in self.val_loader:
+                images = images.to(self.device, non_blocking=True)
+                targets = self._move_targets(targets)
+                outputs = self.model(images, targets)
+                for key, value in outputs.items():
+                    if key.startswith("loss"):
+                        loss_tracker[key] += value.item()
+                pred_masks = torch.sigmoid(outputs["pred_masks"]) > 0.5
+                semantic_pred = self._compose_semantic(pred_masks, outputs["pred_logits"])
+                target_semantic = torch.stack([t["semantic_mask"] for t in targets]).to(self.device)
+                miou, dice = compute_semantic_metrics(semantic_pred, target_semantic, self.num_classes)
                 total_miou += miou
                 total_dice += dice
-        size = max(1, len(dataloader))
-        return {
-            "loss": total_loss / size,
-            "miou": total_miou / size,
-            "dice": total_dice / size,
-        }
+        num_batches = max(1, len(self.val_loader))
+        val_stats = {k: v / num_batches for k, v in loss_tracker.items()}
+        val_stats["miou"] = total_miou / num_batches
+        val_stats["dice"] = total_dice / num_batches
+        return val_stats
 
-    def _save_checkpoint(self, path: Path, epoch: int) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(
-            {
-                "model": self.model.state_dict(),
-                "optimizer": self.optimizer.state_dict(),
-                "epoch": epoch,
-                "best_miou": self.best_miou,
-            },
-            path,
-        )
+    def _compose_semantic(self, pred_masks: torch.Tensor, pred_logits: torch.Tensor) -> torch.Tensor:
+        scores = torch.softmax(pred_logits, dim=-1)[..., :-1]
+        conf, labels = scores.max(dim=-1)
+        b, q, h, w = pred_masks.shape
+        semantic = torch.zeros((b, h, w), dtype=torch.long, device=pred_masks.device)
+        for query in range(q):
+            mask = pred_masks[:, query]
+            label = labels[:, query] + 1
+            score = conf[:, query]
+            mask = mask & (score[:, None, None] > 0.3)
+            semantic = torch.where(mask, label[:, None, None], semantic)
+        return semantic
+
+    def _log_epoch(self, epoch: int, train_stats: Dict[str, float], val_stats: Dict[str, float]) -> None:
+        for key, value in train_stats.items():
+            self.writer.add_scalar(f"train/{key}", value, epoch)
+        for key, value in val_stats.items():
+            self.writer.add_scalar(f"val/{key}", value, epoch)
+
+    def _move_targets(self, targets: List[Dict[str, torch.Tensor]]) -> List[Dict[str, torch.Tensor]]:
+        moved: List[Dict[str, torch.Tensor]] = []
+        for target in targets:
+            moved.append({k: (v.to(self.device) if torch.is_tensor(v) else v) for k, v in target.items()})
+        return moved
+
+    def _save_checkpoint(self, epoch: int, best: bool = False) -> None:
+        state = {
+            "model": self.model.state_dict(),
+            "optimizer": self.optimizer.state_dict(),
+            "epoch": epoch,
+            "best_miou": self.best_miou,
+        }
+        path = self.checkpoint_dir / ("best.pt" if best else "last.pt")
+        torch.save(state, path)

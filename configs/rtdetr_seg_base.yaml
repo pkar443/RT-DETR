@@ -1,0 +1,21 @@
+model:
+  num_classes: 4
+  mask_dim: 256
+  backbone_name: rtdetr_resnet50
+  pretrained_weights: null
+  freeze_backbone: false
+  temporal_consistency: false
+
+training:
+  epochs: 50
+  batch_size: 8
+  learning_rate: 5.0e-4
+  weight_decay: 1.0e-4
+  betas: [0.9, 0.999]
+  num_workers: 4
+  image_size: [640, 640]
+  seed: 42
+  checkpoint_dir: checkpoints/stage1
+
+logging:
+  log_dir: runs
